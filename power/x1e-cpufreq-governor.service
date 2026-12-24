@@ -1,0 +1,19 @@
+# Switch all CPU clusters to the schedutil governor once the SCMI cpufreq
+# driver has created the policies. schedutil follows scheduler utilization
+# and enables energy-aware scheduling (the kernel built an energy model for
+# the three clusters); the built-in default, ondemand, jumps to 3.4 GHz on
+# any brief wake-up.
+# Install: sudo cp power/x1e-cpufreq-governor.service /etc/systemd/system/
+#          sudo systemctl enable --now x1e-cpufreq-governor.service
+[Unit]
+Description=Set schedutil cpufreq governor on all CPU clusters
+After=systemd-modules-load.service
+ConditionPathExistsGlob=/sys/devices/system/cpu/cpufreq/policy*
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'for p in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do echo schedutil > "$p"; done'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

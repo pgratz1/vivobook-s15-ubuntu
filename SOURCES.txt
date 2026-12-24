@@ -1,0 +1,6 @@
+Sources (both MIT-licensed scripts/docs, BSD-3-Clause dts):
+  overlay/10-audio.dtsi, ucm/*, 50-qcom-camss-hide-v4l2.conf: https://github.com/BurninChrome/vivobook-s15-fedora (c35ad94)
+  patch-vmlinuz-dtb.py: https://github.com/bingo1991/qcom-x1e-vivobook-s15 (047495e)
+  overlay/20-camera.dtsi: adapted from bingo1991's x1-asus-vivobook-s15-camera-probe.dtsi to the CAMSS binding used by Ubuntu linux-qcom-x1e 7.2.0-18 (cross-checked against x1e80100-asus-zenbook-a14.dtb of the same kernel)
+  keyboard/hid-asus-ec/hid-asus-ec.c: kernel/patches/0300-HID-asus-ec-add-ASUS-EC-hotkeys-and-keyboard-backlight.patch from https://github.com/BurninChrome/vivobook-s15-fedora (main, 2026-12-23), GPL-2.0-or-later; itself based on Alexandru Marc Serdeliuc's "HID: asus: add new Asus EC hid device" (linux-input, 2025-12-21) and Icecream95's HID-BPF program (https://github.com/icecream95/udev-hid-bpf)
+  keyboard/70-vivobook-s15-kbd-hidraw.rules: userspace/keyboard/ in the same BurninChrome repo (MIT)

@@ -1,0 +1,4 @@
+# build outputs (kernel-version specific, regenerate with ./build-dtb.sh)
+build/
+__pycache__/
+*.pyc
