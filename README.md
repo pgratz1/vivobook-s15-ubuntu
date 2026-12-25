@@ -101,6 +101,59 @@ Governor: the kernel defaults to `ondemand`, which spikes idle clusters to
 Result on 2026-12-23: idle draw fell from about 10.2 W to about 8.5 W just
 from loading scmi-cpufreq (ondemand, 120 Hz panel, Maestral still syncing).
 
+## Power: battery saver script (added 2026-12-25)
+
+`power/battery-saver.sh` is the X1E equivalent of `powertop --auto-tune` plus
+a cpufreq cap: one root script that pushes everything with a power knob toward
+its lowest usable state, records each old value in
+`/run/x1e-battery-saver/state`, and puts it all back on `off` (a reboot also
+resets everything). Nothing is installed unless you ask for the udev rule.
+
+```bash
+sudo power/battery-saver.sh on             # desktop stays responsive
+sudo power/battery-saver.sh on --extreme   # longest runtime, noticeably slower
+sudo power/battery-saver.sh off            # restore every recorded setting
+sudo power/battery-saver.sh status         # settings + instantaneous draw
+power/battery-saver.sh measure 30          # 30 s average draw and estimated runtime (no root)
+sudo power/battery-saver.sh install-udev [--extreme]   # auto: on at unplug, off at plug-in, replayed at boot
+sudo power/battery-saver.sh uninstall-udev
+```
+
+What it changes (normal / extreme):
+
+| Area | Setting | normal | extreme |
+|---|---|---|---|
+| CPU | `scaling_max_freq` on all three clusters (table 710 MHz..3.42 GHz) | 2.19 GHz | 1.44 GHz |
+| CPU | governor `schedutil`, `boost` 0, cpuidle governor `menu` -> `teo` | yes | yes |
+| CPU | cores offline (lets firmware power-collapse the whole cluster) | none | 8-11 |
+| GPU | Adreno devfreq `max_freq` (table 300 MHz..1.25 GHz) | 687 MHz | 390 MHz |
+| PCIe | ASPM policy `default` -> `powersupersave`; runtime PM `auto` on root ports, Wi-Fi, NVMe | yes | yes |
+| USB | runtime PM `auto` on the four dwc3 controllers, xHCI, PHYs; 2 s autosuspend for USB devices | no | yes |
+| Radios | Wi-Fi power save on; Bluetooth rfkill-blocked | wifi only | both |
+| Storage | `laptop_mode` 5, dirty writeback/expire 5 s -> 60 s | yes | yes |
+| Display | panel brightness capped (% of max); keyboard backlight off | 30 % | 15 % |
+| Display | panel refresh to the lowest mode at the current resolution (120 -> 60 Hz) via `kscreen-doctor` in the user's Wayland session | yes | yes |
+| Platform | `powerprofilesctl set power-saver` (placeholder driver on this kernel; mostly informs KDE) | yes | yes |
+
+Every value is a variable at the top of the script and can be overridden on
+the command line, e.g. `sudo CPU_MAX_KHZ=1920000 BACKLIGHT_PCT=40 power/battery-saver.sh on`
+or `sudo OFFLINE_CPUS="4 5 6 7 8 9 10 11" power/battery-saver.sh on --extreme`
+for a four-core machine.
+
+Why these knobs and not others: `scmi-cpufreq` has no energy-performance
+preference, so the cap on `scaling_max_freq` is the lever (the top of the
+voltage/frequency table is where efficiency collapses); the GPU already drops
+to 300 MHz and runtime-suspends when idle, so only its ceiling is capped; NVMe
+APST is already active with the kernel default 100 ms latency; the audio DSP
+manages its own power; `nmi_watchdog` is already 0. The X1E80100 cpuidle
+driver exposes only WFI and `cpu-sleep-0`, so cluster power collapse is up to
+firmware, which is why taking a whole cluster offline is the extreme option.
+
+Measured 2026-12-25 before running it, idle desktop at 60 Hz and 30 %
+brightness: about 5.9 W. Use `measure` before and after each change to see
+what each knob is worth on your workload; the USB runtime PM step is the one
+to drop first if a USB-C dock or hot-plugged device stops being detected.
+
 ## Keyboard: Fn hotkeys, keyboard backlight, Fn-lock (added 2026-12-23)
 
 Status: working. Install with `sudo keyboard/install.sh`; details below.
