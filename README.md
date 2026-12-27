@@ -131,12 +131,12 @@ What it changes (normal / extreme):
 | USB | runtime PM `auto` on the four dwc3 controllers, xHCI, PHYs; 2 s autosuspend for USB devices | no | yes |
 | Radios | Wi-Fi power save on; Bluetooth rfkill-blocked | wifi only | both |
 | Storage | `laptop_mode` 5, dirty writeback/expire 5 s -> 60 s | yes | yes |
-| Display | panel brightness capped (% of max); keyboard backlight off | 30 % | 15 % |
+| Display | keyboard backlight off (panel brightness is left alone: set it by hand for the room) | yes | yes |
 | Display | panel refresh to the lowest mode at the current resolution (120 -> 60 Hz) via `kscreen-doctor` in the user's Wayland session | yes | yes |
 | Platform | `powerprofilesctl set power-saver` (placeholder driver on this kernel; mostly informs KDE) | yes | yes |
 
 Every value is a variable at the top of the script and can be overridden on
-the command line, e.g. `sudo CPU_MAX_KHZ=1920000 BACKLIGHT_PCT=40 power/battery-saver.sh on`
+the command line, e.g. `sudo CPU_MAX_KHZ=1920000 GPU_MAX_HZ=800000000 power/battery-saver.sh on`
 or `sudo OFFLINE_CPUS="4 5 6 7 8 9 10 11" power/battery-saver.sh on --extreme`
 for a four-core machine.
 
@@ -149,10 +149,15 @@ manages its own power; `nmi_watchdog` is already 0. The X1E80100 cpuidle
 driver exposes only WFI and `cpu-sleep-0`, so cluster power collapse is up to
 firmware, which is why taking a whole cluster offline is the extreme option.
 
-Measured 2026-12-25 before running it, idle desktop at 60 Hz and 30 %
-brightness: about 5.9 W. Use `measure` before and after each change to see
-what each knob is worth on your workload; the USB runtime PM step is the one
-to drop first if a USB-C dock or hot-plugged device stops being detected.
+Measured 2026-12-27, idle desktop at 60 Hz: 5.5 W before, 4.7 to 4.9 W after
+`on` (that run also capped the then-100 % brightness; the cap has since been
+removed, so expect less at idle). The non-display knobs matter mostly under
+load, where the 2.19 GHz cap keeps a compile or a heavy web page near 12 to
+15 W instead of 25 to 30 W. On this OLED panel, brightness and how much white
+is on screen are the biggest idle levers; a dark theme costs nothing. Use
+`measure` before and after each change to see what a knob is worth on your
+workload; the USB runtime PM step is the one to drop first if a USB-C dock or
+hot-plugged device stops being detected.
 
 ## Keyboard: Fn hotkeys, keyboard backlight, Fn-lock (added 2026-12-23)
 
@@ -268,3 +273,59 @@ UPower starts.
 See `SOURCES.txt`. Community references used: BurninChrome/vivobook-s15-fedora
 (driver, udev rule), omacom/omarchy issue 17473 (hotkey codes), Icecream95's
 udev-hid-bpf (HID-BPF alternative, not used here).
+
+## Display manager: SDDM login race (added 2026-12-27)
+
+Symptom: after typing the password at SDDM the screen stays blank for 30 s
+before Plasma appears, and exactly 60 s after that you are thrown back to a
+fresh SDDM login screen on tty1. The desktop is still running on tty2
+(Ctrl+Alt+F2 gets it back). Logging in again at that second greeter starts a
+second Plasma inside the same user session and the machine locks up.
+
+Journal signature (`journalctl -b -o short-monotonic`):
+
+```
+sddm-helper[N]: Jumping to VT 2              <- a few ms BEFORE ...
+systemd-logind[..]: Session 1 logged out.    <- ... the greeter session is gone
+sddm[..]: Session started false              <- +30 s
+sddm-helper[..]: [PAM] Closing session       <- +90 s
+sddm[..]: Auth: sddm-helper exited with 2
+sddm[..]: Greeter starting...
+```
+
+Cause: SDDM 0.21.0 race, upstream issue #2129 / #2211. On login the greeter
+closes its only window and Qt's quit-on-last-window-closed exits it; the helper
+then SIGTERMs the greeter's kwin_wayland right away. If the user session's
+`VT_ACTIVATE(2)`+`VT_WAITACTIVE` lands while logind is still resetting tty1
+from VT_PROCESS to VT_AUTO, the kernel drops the pending switch and
+`VT_WAITACTIVE` blocks for ever. The helper's 30 s `waitForStarted` expires,
+SDDM treats the session as failed, SIGTERMs the child (which ironically
+unblocks it, so Plasma starts), waits 60 s, SIGKILLs `startplasma-wayland`
+and respawns the greeter. In good boots the greeter session is removed before
+the jump; the race is a matter of milliseconds and started showing up here
+on 2026-12-27 without any package change.
+
+Fix: upstream commit da0b64d (`greeter: Don't quit when the last window
+closes`, on the develop branch, not released). Ubuntu's
+`0.21.0+git20250502.4fe234b-2ubuntu3` does not carry it, so rebuild the
+Ubuntu package with it:
+
+```
+sudo sddm/build-sddm.sh deps      # build dependencies
+     sddm/build-sddm.sh build     # fetch the Ubuntu source, add the patch, build
+sudo sddm/build-sddm.sh install   # dpkg -i, no sddm restart; effective next boot
+```
+
+The patch is `sddm/greeter-dont-quit-on-last-window-closed.patch`; the build
+happens in `build/sddm/` (gitignored). The local package is versioned
+`...-2ubuntu3+local1`: newer than the installed one, older than any future
+`2ubuntu4` or new upstream snapshot, so the next Ubuntu sddm upload replaces it
+through a normal `apt upgrade`, nothing to unpin. To revert earlier:
+`sudo apt-get install --reinstall sddm=<candidate version>`.
+
+Not related, despite looking scary in the same log: the
+`gen70500_sqe.fw failed with error -2` lines at 1.6 s are the initrd probing
+before the root fs is mounted (the GMU firmware loads at ~7 s and freedreno
+works), `Failed to open /dev/dri/renderD128 (No such device)` is KWin reacting
+to the extra greeter grabbing the seat, and `Pageflip timed out` is a separate
+msm driver quirk present in healthy boots too.

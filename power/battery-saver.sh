@@ -8,7 +8,7 @@
 #
 #   sudo power/battery-saver.sh on             # desktop stays snappy
 #   sudo power/battery-saver.sh on --extreme   # longest runtime: 8 cores,
-#                                              #  1.44 GHz, 15% backlight, BT off
+#                                              #  1.44 GHz, USB suspend, BT off
 #   sudo power/battery-saver.sh off            # put every setting back
 #   sudo power/battery-saver.sh status         # settings + current draw
 #   power/battery-saver.sh measure [SECONDS]   # average draw, est. runtime (no root)
@@ -16,7 +16,8 @@
 #   sudo power/battery-saver.sh uninstall-udev
 #
 # Override any tunable on the command line, e.g.:
-#   sudo CPU_MAX_KHZ=1920000 BACKLIGHT_PCT=40 power/battery-saver.sh on
+#   sudo CPU_MAX_KHZ=1920000 GPU_MAX_HZ=800000000 power/battery-saver.sh on
+# Panel brightness is deliberately left alone: set it by hand for the room.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SELF="$HERE/$(basename "$0")"
@@ -36,7 +37,6 @@ CPU_GOVERNOR=${CPU_GOVERNOR:-schedutil}                # scmi-cpufreq has no EPP
 OFFLINE_CPUS=${OFFLINE_CPUS:-$(pick "" "8 9 10 11")}   # whole cluster off lets firmware power-collapse it
 IDLE_GOVERNOR=${IDLE_GOVERNOR:-teo}                    # teo picks the deeper cpu-sleep state more often than menu
 GPU_MAX_HZ=${GPU_MAX_HZ:-$(pick 687000000 390000000)}  # Adreno devfreq cap (table: 300 MHz..1.25 GHz)
-BACKLIGHT_PCT=${BACKLIGHT_PCT:-$(pick 30 15)}          # panel brightness ceiling, % of max
 KBD_BACKLIGHT=${KBD_BACKLIGHT:-0}
 REFRESH_MIN=${REFRESH_MIN:-1}                          # 1 = switch panel to its lowest refresh rate (120 -> 60 Hz)
 ASPM_POLICY=${ASPM_POLICY:-powersupersave}
@@ -140,11 +140,6 @@ do_on() {
 
 	echo "-- display"
 	for l in /sys/class/leds/*kbd_backlight*; do [ -e "$l/brightness" ] && save_set "$l/brightness" "$KBD_BACKLIGHT"; done
-	for b in /sys/class/backlight/*; do
-		[ -e "$b/brightness" ] || continue
-		local max cur cap; max=$(cat "$b/max_brightness"); cur=$(cat "$b/brightness"); cap=$(( max * BACKLIGHT_PCT / 100 ))
-		if [ "$cur" -gt "$cap" ]; then save_set "$b/brightness" "$cap"; else skip "$(basename "$b") at $((cur*100/max))%, under the $BACKLIGHT_PCT% cap"; fi
-	done
 	if [ "$REFRESH_MIN" = 1 ]; then
 		local plain; plain=$(kscreen_plain)
 		if [ -z "$plain" ]; then skip "refresh rate: no user Wayland session reachable (run 'kscreen-doctor output.eDP-1.mode.2880x1620@60' yourself)"; else

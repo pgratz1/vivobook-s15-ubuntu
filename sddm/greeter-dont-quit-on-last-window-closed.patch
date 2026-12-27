@@ -1,0 +1,37 @@
+Description: greeter: Don't quit when the last window closes
+ On login success the greeter closes its QQuickView (GreeterApp.cpp,
+ connect(loginSucceeded, view, close)).  With Qt's default
+ quitOnLastWindowClosed that exits the greeter with status 0, and
+ sddm-helper-start-wayland immediately SIGTERMs the greeter's kwin_wayland.
+ logind then resets tty1 from VT_PROCESS to VT_AUTO while the user-session
+ helper is doing VT_ACTIVATE(tty2) + VT_WAITACTIVE; the pending switch is
+ cancelled and VT_WAITACTIVE blocks.  Result: 30 s stall (QProcess
+ waitForStarted), "Session started false", SIGTERM unblocks the child so
+ Plasma starts anyway, then 60 s later the helper SIGKILLs startplasma-wayland
+ and SDDM throws a fresh greeter on tty1 while the desktop keeps running on tty2.
+ .
+ With this patch the greeter stays alive until the daemon stops it
+ (Greeter::stop, 5 s after "Session started true"), so the compositor
+ teardown can no longer race the session's VT switch.
+Author: Daniel Betz <dnlbtz@gmail.com>
+Origin: upstream, https://github.com/sddm/sddm/commit/da0b64d8e2378c4bce16cbea6cac2ffc89ad1a4a
+Bug: https://github.com/sddm/sddm/issues/2211
+Bug: https://github.com/sddm/sddm/issues/2129
+Applied-Upstream: develop, commit da0b64d
+Last-Update: 2026-12-27
+---
+diff --git a/src/greeter/GreeterApp.cpp b/src/greeter/GreeterApp.cpp
+index be4f9f000..a8a456a17 100644
+--- a/src/greeter/GreeterApp.cpp
++++ b/src/greeter/GreeterApp.cpp
+@@ -361,6 +361,10 @@ int main(int argc, char **argv)
+         qputenv("QT_IM_MODULE", inputMethod.toLocal8Bit());
+ 
+     QGuiApplication app(argc, argv);
++
++    // Don't quit when the last screen and thus the last view disappears
++    app.setQuitOnLastWindowClosed(false);
++
+     SDDM::SignalHandler s;
+     QObject::connect(&s, &SDDM::SignalHandler::sigtermReceived, &app, [] {
+         QCoreApplication::instance()->exit(-1);
