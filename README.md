@@ -4,7 +4,8 @@ Scripts, device-tree overlay, kernel module and notes that make the remaining
 hardware of this laptop work on Ubuntu 26.04 with the `linux-qcom-x1e` kernel
 from the ubuntu-concept/x1e PPA (tested on 7.2.0-18-qcom-x1e, KDE Plasma on
 Wayland). Covered: speakers, headset jack and microphones, the front camera,
-CPU frequency scaling, and the keyboard's Fn hotkeys, backlight and Fn-lock.
+CPU frequency scaling, a battery-saver script, suspend diagnostics, the
+keyboard's Fn hotkeys, backlight and Fn-lock, and the SDDM login race.
 Each section below explains what was broken, why, and what the fix does.
 Everything is re-runnable and reversible.
 
@@ -158,6 +159,182 @@ is on screen are the biggest idle levers; a dark theme costs nothing. Use
 `measure` before and after each change to see what a knob is worth on your
 workload; the USB runtime PM step is the one to drop first if a USB-C dock or
 hot-plugged device stops being detected.
+
+## Power: suspend / resume (investigation started 2026-12-27)
+
+Status: diagnosed and worked around. The firmware's `deep` state wakes the
+machine by itself after exactly 10 minutes (a firmware/ADSP timer, no
+Linux-visible IRQ) and saves no power over `s2idle`; `s2idle` holds but
+leaves the panel colours wrong until a mode set. `sudo power/sleep-debug.sh
+install` makes `s2idle` the default and adds a post-resume mode set. Symptom
+reported: the laptop sleeps, wakes by itself after a few minutes, and does
+not go back to sleep.
+
+### What the journal shows (Dec 23 to 25, kernel 7.2.0-18, state `deep`)
+
+Suspend itself works: `mem_sleep` defaults to `deep` (PSCI system suspend, the
+firmware advertises it), every cycle gets through "Disabling non-boot CPUs",
+and the one cycle done with the lid closed (Dec 24, 07:20) held for 18 minutes
+and ended with "Lid opened". With the lid open the other six cycles lasted
+6 s, 38 s, 68 s, 2 min 22 s, 2 min 34 s and 78 s. Three of those were followed
+within seconds by a screen-unlock, so someone was at the machine; the other
+three were not, which looks like a spurious wake. No cycle recorded a cause,
+because `/sys/power/pm_debug_messages` was 0, so the kernel never logged
+"Triggering wakeup from IRQ N".
+
+Devices armed as wake sources on this board (DT `wakeup-source`): the lid
+switch (`gpio-keys`), the power button, the keyboard EC at i2c `5-003a` and the
+touchpad at i2c `2-0015` (both `hid-over-i2c`), the Wi-Fi MHI controller, the
+four dwc3 USB controllers, the ADSP/CDSP remoteprocs and the thermal sensors.
+There is no RTC alarm set and no systemd timer with `WakeSystem=` (and Linux
+could not set one: the RTC node has `qcom,no-alarm`).
+
+The prime suspect is the I2C HID keyboard/touchpad interrupt: two Launchpad
+reports on sibling X1E laptops found exactly that. On a Yoga Slim 7x
+([LP: #2120769](https://bugs.launchpad.net/bugs/2120769)) `pm_debug_messages`
+showed "Triggering wakeup from IRQ 203", the `hid-over-i2c` line in
+`/proc/interrupts`; on a Zenbook A14 ([LP: #2127013](https://bugs.launchpad.net/bugs/2127013))
+the wakes were the `hid-over-i2c` IRQ and, when charging, `pmic_glink.ucsi`.
+The same interrupt would also explain "never goes back to sleep": if the
+touchpad or EC keeps sending reports, Plasma sees user activity and its idle
+timer never expires. Alternatives still open: the ASUS EC sending a periodic
+report on the keyboard HID link, the ADSP battery manager (glink IRQs fire
+about 3 to 4 times a second even at idle), and the Wi-Fi MHI wake.
+
+Plasma side: `~/.config/powerdevilrc` has `AutoSuspendAction=0` on AC (never
+auto-suspend while plugged in) and the Plasma default on battery. That is not
+a bug, but it means a spurious wake while plugged in stays awake by design.
+
+### First logged test (2026-12-27, lid open, hands off)
+
+`test` with `pm_debug_messages` on: `deep` held for exactly
+"Timekeeping suspended for 599.236 seconds", then the machine woke by itself.
+The kernel's "Checking wakeup interrupts" pass found no armed IRQ pending,
+`/sys/power/pm_wakeup_irq` reports no data, and the only wakeup-source
+counters that moved were the keyboard EC (one event) and
+`qcom-battmgr-bat` (one event, 82 ms after resume, the battery status push
+that follows every resume). So no device Linux knows about woke it; with
+`deep` being PSCI SYSTEM_SUSPEND, the wake came from firmware or the PMIC.
+Ten minutes to the second is a timer, and the RTC node's `qcom,no-alarm`
+says the firmware, not Linux, owns the PMIC alarm. Working theory: the ASUS
+firmware arms a 10-minute alarm whenever it enters system suspend (the kind of
+periodic wake Windows modern standby relies on), so `deep` can never hold
+longer than that on this firmware. The keyboard/touchpad theory above is
+not what woke it this time, but the hands-off counter check after resume did
+show the touchpad streaming interrupts (about 37 a second with nobody
+touching it), which is still the best explanation for Plasma never idling
+back to sleep afterwards.
+
+Two ways out, to be settled by the next two tests: `s2idle` (the AP stays
+under Linux control; a firmware alarm cannot pull it out, but the X1E cpuidle
+driver only exposes `cpu-sleep-0`, so the drain may be a lot higher), or
+stay on `deep` and re-suspend automatically after a wake that no Linux IRQ
+caused. `test` now reads the PMIC RTC alarm registers before and after
+(through the SPMI regmap in debugfs) to confirm or refute the firmware-alarm
+theory, prints the battery energy used while asleep, and takes `--state`.
+
+Second `deep` run (14:48): again 599.2 s, again no Linux-visible IRQ. The
+PMIC RTC alarm registers (read through the SPMI regmap) showed no alarm armed
+before suspend and no alarm status latched after, so the 10-minute timer is
+not the PMIC RTC: it is in the SoC firmware (AOP/TZ) or the ADSP. Battery
+energy dropped 420 mWh in those 10 minutes, about 2.5 W, so `deep` on this
+firmware is barely a sleep state at all (roughly a day on a full battery).
+The touchpad again raised 38 interrupts a second with nobody touching it.
+
+Hands-off input check (`input 10`): the touchpad raised 0 interrupts and 0
+events in 10 s, so it does not stream on its own; the earlier post-resume
+counts were the pointer being moved. That theory is dropped. `status`
+showed no PMIC RTC alarm at any time.
+
+`s2idle` run (15:04): held 12 minutes and was ended by IRQ 207, the keyboard,
+when a key was tapped on purpose. Battery energy dropped 560 mWh in those
+12 minutes, about 2.8 W, the same as `deep`. The kernel log shows the
+10-minute event is real in `s2idle` too: timekeeping was stopped for 595.9 s,
+then came a burst of 27 zero-length wakeups, then 121 s more of idle. In
+`s2idle` that event is just an interrupt the kernel services and goes back
+to sleep on; in `deep` the same event is a full firmware wake. After this
+resume the desktop colours looked slightly off (kwin logged "The main
+thread was hanging temporarily" right after resume); whether that is a
+one-off or an `s2idle` display-resume bug is still open.
+
+**Conclusion so far:** `s2idle` is the usable sleep state on this firmware.
+`deep` cannot hold longer than 10 minutes with the lid open and saves
+nothing over `s2idle`. Both cost about 2.5 W asleep (roughly 20 hours on a
+full battery), which is the platform's current state on Linux rather than
+something this repo can fix: the X1E cpuidle driver exposes only
+`cpu-sleep-0`, so clusters and the SoC never power-collapse. (The one
+lid-closed `deep` cycle on Dec 24 held 18 minutes, so the firmware timer
+may depend on lid or AC state; not re-tested.)
+
+**s2idle colour glitch.** After the `s2idle` resume the wallpaper's purple
+and blue gradients looked wrong while text and flat colours looked normal.
+A Spectacle screenshot compared pixel by pixel against the wallpaper file
+(`Next`, dark variant, scaled to 2880x1620) matched to within 1/255 on
+average, so kwin's composited frame is correct and the fault is downstream
+of the compositor: display-controller colour state (dither/gamma/CSC) or
+the eDP link not fully restored by the `msm` driver's s2idle resume. A
+forced mode set repairs it: `kscreen-doctor output.eDP-1.mode.1` (120 Hz),
+then back to `mode.2` (60 Hz), confirmed by eye. A DPMS off/on was not
+needed. `power/resume-display-fix.sh` does that flip for every enabled
+output inside the active Wayland session (found through `loginctl`), and
+`power/x1e-resume-display-fix.service` runs it 3 s after every resume.
+
+`install` therefore makes `s2idle` the default through a systemd
+`sleep.conf` drop-in (`MemorySleepMode=s2idle`, systemd 259 here), installs
+the resume display fix, keeps `pm_debug_messages` on, and only adds the
+keyboard/touchpad udev rule if asked (`--no-input-wake`). `test` also lists
+every IRQ that fired while asleep, which is how the 10-minute event gets a
+name on a later run.
+
+Confirmation run after `install` (15:29 to 16:59): `s2idle` held 90 minutes
+and ended on IRQ 207, a deliberate key press; the panel colours were right
+on resume with no manual step. Battery energy fell 4130 mWh in 5415 s,
+2.75 W, a figure long enough to trust. The interrupt counts over the nap
+name the 10-minute event: `glink-smem`/`ipcc_0` fired about 1450 times and
+`qcom-battmgr-bat` logged seven status pushes, one every 13 minutes or so.
+That is the ADSP battery manager talking to the kernel. In `s2idle` the
+kernel services it and goes back to idle; in `deep` the ADSP's message is a
+firmware-level wake of the whole SoC. The other steady sources were the
+arch timer (3.6 ticks a second, 189 separate idle segments), the GPU and
+the display controller IRQs, and Wi-Fi MSIs. The drain itself is a platform
+limit for now: with only `cpu-sleep-0` exposed and no cluster or system
+idle state in Ubuntu's device tree, the SoC never power-collapses. Enabling
+those domain idle states in the DTB overlay is the next lever if 2.75 W
+matters, and it is a separate, riskier project.
+
+### Tool: `power/sleep-debug.sh`
+
+```bash
+sudo power/sleep-debug.sh status                 # sleep state, armed wake sources and IRQs, PMIC alarm
+sudo power/sleep-debug.sh input 10               # hands-off: do keyboard/touchpad interrupts become input events?
+sudo power/sleep-debug.sh test                   # log the wake cause (wake it yourself with the power button if it holds)
+sudo power/sleep-debug.sh test --state s2idle    # same, but in s2idle instead of the firmware's deep state
+sudo power/sleep-debug.sh test --no-input-wake   # same with keyboard+touchpad wake off
+sudo power/sleep-debug.sh report                 # analyse the most recent suspend in the journal
+sudo power/sleep-debug.sh install [--no-input-wake]   # s2idle default + resume display fix (+ optional keyboard/touchpad wake off)
+power/resume-display-fix.sh                      # by hand, as the desktop user: panel mode flip if colours look wrong
+sudo power/sleep-debug.sh uninstall
+```
+
+`test` turns on `pm_debug_messages`, snapshots `/sys/kernel/debug/wakeup_sources`,
+suspends, and on resume prints the wake IRQ and its `/proc/interrupts` line,
+"Timekeeping suspended for N seconds", every wakeup source whose counters
+moved, and the first user-space activity after resume. `--alarm MIN` would arm
+the RTC as a control, but on this board the PMIC RTC node carries
+`qcom,no-alarm` (the firmware owns the alarm; `rtcwake` fails with EINVAL and
+`/sys/class/rtc/rtc0` has no `wakealarm`), so the script skips it with a note.
+Instead, if the machine holds for about 10 minutes, wake it with the power
+button or the lid; both are logged, so the report tells a self-wake from a
+manual one. `--no-input-wake` disables the keyboard and touchpad as wake
+sources for that one test only (restored afterwards), for a direct A/B.
+Everything is sysfs and udev; nothing touches the DTB or the kernel.
+
+Protocol used here, lid open, hands off the machine: `test` (deep) twice,
+`status`, `input 10`, then `test --state s2idle`; results above. To apply the
+conclusion: `sudo power/sleep-debug.sh install`, then any later suspend
+(lid, menu, idle timer) uses `s2idle`; `report` shows what woke it, since
+`pm_debug_messages` stays on. `uninstall` puts the kernel default (`deep`)
+back.
 
 ## Keyboard: Fn hotkeys, keyboard backlight, Fn-lock (added 2026-12-23)
 

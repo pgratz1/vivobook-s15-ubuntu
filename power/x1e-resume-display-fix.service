@@ -1,0 +1,10 @@
+[Unit]
+Description=Vivobook S 15: re-set the panel mode after resume (s2idle colour glitch)
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/x1e-vivobook/resume-display-fix.sh
+
+[Install]
+WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
