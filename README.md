@@ -4,8 +4,8 @@ Scripts, device-tree overlay, kernel module and notes that make the remaining
 hardware of this laptop work on Ubuntu 26.04 with the `linux-qcom-x1e` kernel
 from the ubuntu-concept/x1e PPA (tested on 7.2.0-18-qcom-x1e, KDE Plasma on
 Wayland). Covered: speakers, headset jack and microphones, the front camera,
-CPU frequency scaling, a battery-saver script, suspend diagnostics, the
-keyboard's Fn hotkeys, backlight and Fn-lock, and the SDDM login race.
+CPU frequency scaling, battery-saver and performance modes, suspend diagnostics,
+the keyboard's Fn hotkeys, backlight and Fn-lock, and the SDDM login race.
 Each section below explains what was broken, why, and what the fix does.
 Everything is re-runnable and reversible.
 
@@ -159,6 +159,56 @@ is on screen are the biggest idle levers; a dark theme costs nothing. Use
 `measure` before and after each change to see what a knob is worth on your
 workload; the USB runtime PM step is the one to drop first if a USB-C dock or
 hot-plugged device stops being detected.
+
+## Power: performance mode (added 2026-12-28)
+
+KDE's power-mode switch offers only "balanced" and "power saver" on this
+laptop because power-profiles-daemon finds nothing to drive: no ACPI
+`platform_profile` (device-tree boot, no ACPI), and `scmi-cpufreq` has no
+energy-performance preference. It falls back to its "placeholder" driver,
+which publishes the setting on D-Bus and changes nothing in hardware.
+`power/performance.sh` does by hand what the missing button does elsewhere,
+with the same record-and-restore design as the battery saver (state in
+`/run/x1e-performance/state`; the two scripts are exclusive and `on` turns
+the other off first).
+
+```bash
+sudo power/performance.sh on          # max ceilings, GPU floor 687 MHz, 120 Hz, no PCIe/Wi-Fi power states
+sudo power/performance.sh on --pin    # also pin the CPU (performance governor) and GPU (1.25 GHz)
+sudo power/performance.sh off
+sudo power/performance.sh status
+```
+
+What `on` changes (normal / `--pin`):
+
+| Area | Setting | normal | pin |
+|---|---|---|---|
+| CPU | all cores online, `scaling_max_freq` = hardware max (3.42 GHz) | yes | yes |
+| CPU | governor | `schedutil` (ramps in 45 us) | `performance` (3.42 GHz always) |
+| CPU | cpuidle governor `menu` (lower wake latency than `teo`) | yes | yes |
+| GPU | `max_freq` 1.25 GHz, `min_freq` 687 MHz (no 300 MHz dips while active) | yes | yes |
+| GPU | devfreq governor | `simple_ondemand` | `performance` |
+| PCIe | ASPM policy `performance`, runtime PM `on` for NVMe, Wi-Fi, root ports | yes | yes |
+| Radios | Wi-Fi power save off | yes | yes |
+| Storage | `laptop_mode` 0, writeback 5 s / expire 30 s (kernel defaults) | yes | yes |
+| Display | panel to its highest refresh rate (60 -> 120 Hz) via `kscreen-doctor` | yes | yes |
+
+Before writing it, the GPU was checked for an actual limit: `devfreq`
+`max_freq` was already 1.25 GHz, the trip that throttles the GPU is at 95 °C
+(it idles at 35 °C), and `trans_stat` shows the clock does reach 1.25 GHz
+under load. The 687 MHz plateau seen on light desktop work is the `msm`
+driver's boost level, with a drop to 300 MHz whenever the GPU idles. Raising
+`min_freq` to 687 MHz removes that dip; `--pin` removes the ramp entirely at
+a real power cost. `cpufreq/boost` exists but this SKU (X1E-78-100) has no
+boost frequencies, so it is left alone.
+
+Plugged in or not makes no difference to what the script can set: the
+firmware imposes no battery-only ceiling here (a 41 W compile ran on battery
+at the full 3.42 GHz). It only changes what it costs. On battery, 120 Hz,
+PCIe links held in L0 and Wi-Fi power save off add roughly 1 to 2 W at idle,
+and the lifted CPU ceiling raises energy per unit of work (see the battery
+saver section: the same compile at 2.19 GHz uses about 40 % less energy for
+about 50 % more time).
 
 ## Power: suspend / resume (investigation started 2026-12-27)
 

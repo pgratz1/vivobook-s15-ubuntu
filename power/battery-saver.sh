@@ -108,7 +108,12 @@ do_on() {
 	for c in $OFFLINE_CPUS; do save_set "/sys/devices/system/cpu/cpu$c/online" 0; done
 
 	echo "-- GPU"
-	for d in /sys/class/devfreq/*.gpu; do [ -d "$d" ] && save_set "$d/max_freq" "$GPU_MAX_HZ"; done
+	for d in /sys/class/devfreq/*.gpu; do
+		[ -d "$d" ] || continue
+		# sysfs max_freq includes transient PM QoS caps (thermal throttling); record the table maximum instead
+		cur=$(cat "$d/max_freq"); tr ' ' '\n' < "$d/available_frequencies" | grep -qx "$cur" || record "$d/max_freq" "$(tr ' ' '\n' < "$d/available_frequencies" | sort -n | tail -1)"
+		save_set "$d/max_freq" "$GPU_MAX_HZ"
+	done
 
 	echo "-- PCIe / NVMe / Wi-Fi"
 	save_set /sys/module/pcie_aspm/parameters/policy "$ASPM_POLICY"
@@ -173,6 +178,12 @@ do_off() {
 			ppd) powerprofilesctl set "$old" 2>/dev/null && ok "power-profiles-daemon -> $old" ;;
 			rfkill:bluetooth) rfkill unblock bluetooth && ok "bluetooth unblocked" ;;
 			kscreen:*) run_as_user kscreen-doctor "output.${key#kscreen:}.mode.$old" >/dev/null 2>&1 && ok "${key#kscreen:} -> $old" || skip "${key#kscreen:}: could not restore $old" ;;
+			*/devfreq/*/min_freq|*/devfreq/*/max_freq)   # a recorded transient QoS value is replaced by the table's min/max
+				tbl="${key%/*}/available_frequencies"
+				if [ -r "$tbl" ] && ! tr ' ' '\n' < "$tbl" | grep -qx "$old"; then
+					case "$key" in *min_freq) old=$(tr ' ' '\n' < "$tbl" | sort -n | head -1) ;; *) old=$(tr ' ' '\n' < "$tbl" | sort -n | tail -1) ;; esac
+				fi
+				if echo "$old" > "$key" 2>/dev/null; then ok "$key -> $old"; else skip "$key: write of $old refused"; fi ;;
 			*) if echo "$old" > "$key" 2>/dev/null; then ok "$key -> $old"; else skip "$key: write of $old refused"; fi ;;
 		esac
 	done
