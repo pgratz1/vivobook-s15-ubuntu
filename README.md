@@ -210,6 +210,20 @@ and the lifted CPU ceiling raises energy per unit of work (see the battery
 saver section: the same compile at 2.19 GHz uses about 40 % less energy for
 about 50 % more time).
 
+### Is a clock ceiling even the limit? `power/load-probe.sh`
+
+`power/load-probe.sh [SECONDS]` (no root) samples per-core CPU busy, per-cluster
+and GPU clocks, GPU clock residency from `devfreq` `trans_stat`, draw, temperatures
+and engaged cooling devices while a game or build runs, then states what the
+numbers look like: one pegged core (single-thread bound), all cores busy
+(CPU bound), GPU mostly at its top clock (GPU bound), GPU active but held
+below its top clock (governor; try `--pin`), or nothing saturated (frame cap,
+vsync, I/O, or software rendering). First use, on a game under development:
+one core at 76 to 95 % with its cluster already at 3417 MHz, the GPU active
+77 % of the time and at 1.25 GHz for half of it, no throttling. That game is
+bound by its main thread, which is why `performance.sh on` changed neither
+its frame rate nor its wattage.
+
 ## Power: suspend / resume (investigation started 2026-12-27)
 
 Status: diagnosed and worked around. The firmware's `deep` state wakes the
